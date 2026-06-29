@@ -33,9 +33,28 @@ JSON_DIR_PATH = "./de_federal_json"  # Folder must exist
 FILE_FILTER = ('')  # ('BJNR002190897', 'BJNR119530979')
 XML_FILENAMES = [f for f in os.listdir(XML_DIR_PATH) if f.endswith(FILE_FILTER+('.xml'))]
 
-# Initialize output dict
-all_laws = {}
-file_keys = {}  # this dictionary will keep track of the files processed under each key
+def remove_year_from_key(key):
+    """Strip a trailing 4-digit year from a law key, e.g. 'UStG 1980' -> 'UStG'."""
+    if key and isinstance(key[-4:], str) and key[-4:].isdigit():
+        key = key[:-4].strip()
+    return key
+
+
+def compute_keys(metadaten):
+    """
+    Derive a law's key from its metadata.
+    Returns (key_planned, key_stripped):
+      key_planned  - jurabk (preferred) or amtabk, with year kept (e.g. 'UStG 1980')
+      key_stripped - the same with a trailing year removed (e.g. 'UStG')
+    The choice between the two is made centrally in main() once every file is
+    known, so that collisions are resolved correctly (see main()).
+    """
+    key_planned = metadaten.get('jurabk', metadaten.get('amtabk'))
+    # In rare cases, a law has multiple of these keys. In that case, we use the first one.
+    while isinstance(key_planned, list):
+        key_planned = key_planned[0]
+    key_stripped = remove_year_from_key(key_planned) if key_planned else None
+    return key_planned, key_stripped
 
 
 def convert_xml_to_dict(element, expected_type: Optional[type] = None) -> Union[str, Dict]:
@@ -112,41 +131,15 @@ def process_file(filename):
         jurabk = Judicial abbreviation of the law.
         amtabk = Official (Amtliche) abbreviation of the law.
         We prefere jurabk over amtabk because it seems to be more common.
-        """
-        key_planned = output['metadaten'].get('jurabk', output['metadaten'].get('amtabk'))
-        # In rare cases, a law has multiple of these keys. In that case, we will use the first one.
-        while isinstance(key_planned, list):
-            key_planned = key_planned[0]
 
-        def remove_year_from_key(key_planned):
-            if isinstance(key_planned[-4:], str) and key_planned[-4:].isdigit():
-                key_planned = key_planned[:-4].strip()
-            return key_planned
-
+        We only compute the candidate keys here. The final choice between the
+        year-stripped key (e.g. 'UStG') and the year-bearing one (e.g. 'UStG 1980')
+        is made in main(): stripping the year is preferred, but only when it does
+        not collide with another law. That decision needs to see every law at
+        once, so it cannot happen here in a worker process (each worker only sees
+        its own subset of files).
         """
-        We have some edge cases, where neither jurabk nor amtabk is a good name for the law. For example, UStG is called UStG 1980.
-        So, if the key ends with a year, remove the year unless that would cause duplicates. There are laws where the year at the end makes sense.
-        """
-        # If the key ends with 4 digits, it ends with a year.
-        key_process = remove_year_from_key(key_planned)
-        # If the key is not unique
-        if key_process in file_keys or key_planned in file_keys:
-            previous_output_key = key_process
-            # If a duplicate is found, rename the previous law to a law with the year suffix.
-            # Get the key we want to use for the previous law instead (with the year)
-            corrected_previous_output_key = all_laws[previous_output_key]['metadaten'].get(
-                'jurabk', all_laws[previous_output_key]['metadaten'].get('amtabk')
-              )
-            # Rename the previous law's key by writing it again and deleting the old entry.
-            if (corrected_previous_output_key != previous_output_key):
-                all_laws[corrected_previous_output_key] = all_laws[previous_output_key]
-                del all_laws[previous_output_key]
-                # Do the same for file_keys
-                file_keys[corrected_previous_output_key] = file_keys[previous_output_key]
-                del file_keys[previous_output_key]
-            # Since stripping the year causes duplicates, we will use the key with the year for this law too.
-            key_process = key_planned
-        file_keys[key_process] = filename
+        key_planned, key_stripped = compute_keys(output['metadaten'])
 
         alt_jurabk = output['metadaten'].get('jurabk')
         if (alt_jurabk):
@@ -243,7 +236,7 @@ def process_file(filename):
                                 for paragraph in this_norm['paragraphs']:
                                     number = str(number)
                                     if str(paragraph['meta']['paragraph_id']) == number:
-                                        if bool(re.match('^\d+$', number)):
+                                        if bool(re.match(r'^\d+$', number)):
                                             number = int(number)
                                             number += 1
                                         else:
@@ -297,7 +290,7 @@ def process_file(filename):
                                         if paragraph['meta']['paragraph_id'] == p_obj['meta']['paragraph_id']:
                                             # We found a duplicate
                                             hard_duplicate = True
-                                            unprocessed_absatze.append(f"{filename} {key_process} {this_norm['meta']['norm_id']} {number}")
+                                            unprocessed_absatze.append(f"{filename} {key_planned} {this_norm['meta']['norm_id']} {number}")
                                             break
                             # Only if we don't have a duplicate, we will push this paragraph.
                             if not hard_duplicate:
@@ -309,18 +302,24 @@ def process_file(filename):
         """
         Law Finish
         """
-        # Add the law to the output dict
-        if key_process is not None and isinstance(key_process, str) and len(key_process) > 0:
-            all_laws[key_process] = output
-            output = {
-                'key': key_process,
+        # Write the law's JSON, carrying both key candidates so that main() can do
+        # the final (cross-file) key assignment and de-duplication in one process.
+        if key_planned is not None and isinstance(key_planned, str) and len(key_planned) > 0:
+            record = {
+                'key_planned': key_planned,
+                'key_stripped': key_stripped,
                 'output': output,
                 'unprocessed_absatze': unprocessed_absatze
             }
             filename_without_ending = filename.split('.')[0]
-            file_path_json = os.path.join(JSON_DIR_PATH, filename_without_ending)
-            with open(f'{file_path_json}.json', 'w') as f:
-                json.dump(output, f, ensure_ascii=False)
+            file_path_json = os.path.join(JSON_DIR_PATH, f'{filename_without_ending}.json')
+            # Write atomically (temp file + rename) so that a torn/interrupted
+            # write under heavy parallel I/O can never leave a half-written file
+            # for the merge step to read.
+            tmp_path = f'{file_path_json}.{os.getpid()}.tmp'
+            with open(tmp_path, 'w', encoding='utf8') as f:
+                json.dump(record, f, ensure_ascii=False)
+            os.replace(tmp_path, file_path_json)
         else:
             print(f"Could not find amtabk or jurabk for {filename}")
 
@@ -349,20 +348,64 @@ def main():
     """
     print(f"Writing to {OUTPUT_FILENAME}.json ...")
 
-    # Get all the JSON filenames in an array
-    JSON_FILENAMES = [f for f in os.listdir(JSON_DIR_PATH) if f.endswith(FILE_FILTER+('.json'))]
+    # Get all the JSON filenames in an array (sorted for deterministic output)
+    JSON_FILENAMES = sorted(f for f in os.listdir(JSON_DIR_PATH) if f.endswith(FILE_FILTER+('.json')))
 
-    # Merge all JSON files to one all_json object and write that to JSON.
-    # We will also store the unprocessed Absätze to write these to a file, too.
-    all_json = {}
+    # Load every per-file record produced by the workers.
+    records = []
     all_unprocessed_absatze = []
+    unreadable = []
     for filename in JSON_FILENAMES:
         file_path_json = os.path.join(JSON_DIR_PATH, filename)
-        with open(file_path_json, encoding="utf8") as file:
-            data = json.load(file)
-            all_json[data['key']] = data['output']
-            if data['unprocessed_absatze']:
-                all_unprocessed_absatze.append(data['unprocessed_absatze'])
+        try:
+            with open(file_path_json, encoding="utf8") as file:
+                data = json.load(file)
+        except (json.JSONDecodeError, OSError) as exc:
+            # Should not happen now that writes are atomic, but never let a single
+            # bad file silently drop laws or abort the whole merge.
+            unreadable.append(filename)
+            print(f"WARNING: could not read {filename} ({exc}) - skipping")
+            continue
+        records.append(data)
+        if data['unprocessed_absatze']:
+            all_unprocessed_absatze.append(data['unprocessed_absatze'])
+    if unreadable:
+        print(f"- {len(unreadable)} per-file JSON(s) were unreadable: {unreadable}")
+
+    """
+    Final key assignment and de-duplication (single process — sees every law).
+
+    Strategy: prefer the year-stripped key (e.g. 'UStG'), but only use it when
+    exactly one law maps to it. When several laws collapse to the same stripped
+    key (e.g. 'RAG 1987', 'RAG 1991' -> 'RAG'), fall back to each law's
+    year-bearing key to keep them distinct. Any remaining exact collisions
+    (genuinely duplicate keys) get a numeric suffix so no law is ever dropped.
+    """
+    stripped_counts = {}
+    for r in records:
+        ks = r.get('key_stripped')
+        if ks:
+            stripped_counts[ks] = stripped_counts.get(ks, 0) + 1
+
+    all_json = {}
+    suffixed = 0
+    for r in records:
+        key_planned = r['key_planned']
+        key_stripped = r['key_stripped']
+        # Use the stripped key only if it is unique across all laws.
+        final_key = key_stripped if (key_stripped and stripped_counts[key_stripped] == 1) else key_planned
+        # Guarantee uniqueness so a collision never overwrites another law.
+        if final_key in all_json:
+            base = final_key
+            i = 2
+            while f"{base}_{i}" in all_json:
+                i += 1
+            final_key = f"{base}_{i}"
+            suffixed += 1
+        all_json[final_key] = r['output']
+
+    if suffixed:
+        print(f"- {suffixed} law(s) had a duplicate key and were given a numeric suffix")
     with open(f'{OUTPUT_FILENAME}.json', 'w') as f:
         json.dump(all_json, f, ensure_ascii=False)
 
